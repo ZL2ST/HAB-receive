@@ -16,7 +16,7 @@ Follow the instructions on the [transmitter codebase](https://github.com/ZL2ST/H
 
 Note that it uses the T3S3 board from Lilygo. In case you want to use something else, such as a spare T Beam Supreme, adjust accordingly.
 
-Board setting for T3S3 such as CPU Frequency and Partition Scheme are provided [here](https://wiki.lilygo.cc/get_started/en/LoRa_GPS/T3S3/T3S3.html#Arduino). 
+Board setting for T3S3 such as CPU Frequency and Partition Scheme are provided [here](https://wiki.lilygo.cc/products/t3-series/t3-s3/#arduino). 
 
 The order of the settings and names slightly vary, but it mostly works.
 
