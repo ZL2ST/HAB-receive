@@ -3,7 +3,6 @@
 #include "LoRaBoards.h" // Handles PMU, SPI, and Pin definitions for LilyGO boards
 
 // --- Radio Initialization ---
-// Uses the same pinout as your transmitter
 SX1262 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUSY_PIN);
 
 // Flag to indicate that a packet was received (used by the interrupt)
@@ -15,7 +14,6 @@ static String dispSnr = "0dB";
 static String dispPacket = "0";
 
 // Interrupt Service Routine (ISR)
-// This function is called automatically when the LoRa module receives a packet
 #if defined(ESP8266) || defined(ESP32)
   ICACHE_RAM_ATTR
 #endif
@@ -23,21 +21,48 @@ void setFlag(void) {
     receivedFlag = true;
 }
 
+// Safely escape control/quote characters to guarantee valid JSON string representation
+String escapeJSON(const String& input) {
+    String output = "";
+    output.reserve(input.length() + 8); // Small buffer optimization
+    for (size_t i = 0; i < input.length(); i++) {
+        char c = input[i];
+        if (c == '"')  output += "\\\"";
+        else if (c == '\\') output += "\\\\";
+        else if (c == '\n') output += "\\n";
+        else if (c == '\r') output += "\\r";
+        else if (c == '\t') output += "\\t";
+        else if (c >= 32 && c <= 126) output += c; // Keep standard printable chars
+    }
+    return output;
+}
+
+// Safe function to calculate right-alignment on the screen without using 'u8g2' macros
+int getRightAlignX(const char* str) {
+    if (disp) {
+        return disp->getDisplayWidth() - disp->getUTF8Width(str) - 21;
+    }
+    return 0;
+}
+
 void setup() {
-    // 115200 baud provides reliable high-bandwidth serial transmission to the laptop
     Serial.begin(115200); 
-    delay(3000); 
+    
+    // On ESP32-S3 (native USB CDC), wait up to 3 seconds for the Serial port to open
+    unsigned long serialStart = millis();
+    while (!Serial && (millis() - serialStart < 3000)) {
+        delay(10);
+    }
 
     // Initialize Board Hardware (Turns on PMU, powers up Radio)
     setupBoards();
 
-    // Initialize the LoRa Radio with the EXACT same parameters as your transmitter:
-    // Freq: 915.0 MHz, BW: 125.0 kHz, SF: 10, CR: 8, SyncWord: 18, TX Power: 22
+    // Initialize the LoRa Radio
     int state = radio.begin(915.0, 125.0, 10, 8, 18, 22);
     
     if (state == RADIOLIB_ERR_NONE) {
-        // Set the interrupt function to trigger on DIO1 (Packet received)
-        radio.setDio1Action(setFlag);
+        // Safe mapping using RadioLib's standard packet received action
+        radio.setPacketReceivedAction(setFlag);
         
         // Start listening for packets
         state = radio.startReceive();
@@ -47,41 +72,57 @@ void setup() {
         }
     } else {
         Serial.printf("{\"error\":\"Radio initialization failed, code %d\"}\n", state);
-        while (true) delay(10); // Halt if radio fails
+        while (true) delay(10); 
     }
     
-    // Send a boot debug message (The Python script is designed to ignore/print non-JSON text)
     Serial.println("Receiver ready. Listening for telemetry...");
     drawMain();
 }
 
 void loop() {
-    // Check if the flag was set by the interrupt
-    if (receivedFlag) {
-        // Reset the flag immediately
-        receivedFlag = false;
+    bool gotPacket = false;
 
+    // Critical section: Safely read and clear the interrupt flag
+    noInterrupts();
+    if (receivedFlag) {
+        gotPacket = true;
+        receivedFlag = false;
+    }
+    interrupts();
+
+    if (gotPacket) {
         String payload;
-        
-        // Read the received string
         int state = radio.readData(payload);
 
-        if (state == RADIOLIB_ERR_NONE) {
-            // Fetch Signal Strength (RSSI) and Signal-to-Noise Ratio (SNR)
-            float rssi = radio.getRSSI();
-            float snr = radio.getSNR();
+        float rssi = 0;
+        float snr = 0;
 
-            // Write to display
+        if (state == RADIOLIB_ERR_NONE) {
+            rssi = radio.getRSSI();
+            snr = radio.getSNR();
+        }
+
+        // --- IMMEDIATELY put the module back into RX mode ---
+        // Doing this here drastically reduces our blind spot while we print and update the screen
+        int rxState = radio.startReceive();
+        if (rxState != RADIOLIB_ERR_NONE) {
+            Serial.printf("{\"error\":\"Failed to restart receive, code %d\"}\n", rxState);
+        }
+
+        if (state == RADIOLIB_ERR_NONE) {
+            // Update display values
             dispRssi = String(rssi) + "dBm";
             dispSnr =  String(snr) + "dB";
             int commaIndex = payload.indexOf(',');
             dispPacket = (commaIndex != -1) ? payload.substring(0, commaIndex) : "E";
+            
+            // Draw to screen (now safe since radio is already actively receiving)
             drawMain();
 
-            // Format data as a clean JSON string for the laptop to parse easily
-            // e.g. {"payload":"1,34.12345,-118.12345,150.5,22.5,1013.25,21.0", "rssi":-95.5, "snr":6.2}
+            // Safe JSON printing
+            String safePayload = escapeJSON(payload);
             Serial.print("{\"payload\":\"");
-            Serial.print(payload);
+            Serial.print(safePayload);
             Serial.print("\",\"rssi\":");
             Serial.print(rssi);
             Serial.print(",\"snr\":");
@@ -89,19 +130,14 @@ void loop() {
             Serial.println("}");
 
         } else if (state == RADIOLIB_ERR_CRC_MISMATCH) {
-            // Received a packet but data is corrupted
             Serial.println("{\"error\":\"CRC Mismatch (Corrupted Packet)\"}");
         } else {
-            // Other receive errors
             Serial.printf("{\"error\":\"Receive failed, code %d\"}\n", state);
         }
-
-        // Put module back into receive mode to catch the next packet
-        radio.startReceive();
     }
 }
 
-void drawMain()
+void drawMain() 
 {
     if (disp) {
         disp->clearBuffer();
@@ -115,12 +151,15 @@ void drawMain()
         disp->print("RSSI:");
 
         disp->setFont(u8g2_font_crox1h_tr);
-        disp->setCursor( U8G2_HOR_ALIGN_RIGHT(dispPacket.c_str()) - 21, 20 );
+        
+        // Calculated positions avoiding macro reliance
+        disp->setCursor(getRightAlignX(dispPacket.c_str()), 20);
         disp->print(dispPacket);
-        disp->setCursor( U8G2_HOR_ALIGN_RIGHT(dispSnr.c_str()) - 21, 35 );
+        disp->setCursor(getRightAlignX(dispSnr.c_str()), 35);
         disp->print(dispSnr);
-        disp->setCursor( U8G2_HOR_ALIGN_RIGHT(dispRssi.c_str()) - 21, 50 );
+        disp->setCursor(getRightAlignX(dispRssi.c_str()), 50);
         disp->print(dispRssi);
+        
         disp->sendBuffer();
     }
 }
